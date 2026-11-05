@@ -625,6 +625,61 @@ EvtTxQueueSetNotificationEnabled(
     TraceExit();
 }
 
+/*++
+Routine Description:
+
+    Put the transmit ring back to the state the chip expects after a reset: no
+    descriptor belongs to the hardware, the next descriptor to program is the
+    first one, and every packet and fragment is back with the operating system.
+
+    The caller must have stopped the chip first. The descriptors are dropped
+    without waiting for the OWN bit, because the hardware will not clear it any
+    more: a descriptor that is left in the ring would keep the queue from ever
+    draining.
+
+Arguments:
+
+    tx      The queue whose ring is reset.
+
+--*/
+void
+RtResetTxRing(
+    _In_ RT_TXQUEUE* tx
+)
+{
+    NET_RING* pr = NetRingCollectionGetPacketRing(tx->Rings);
+    NET_RING* fr = NetRingCollectionGetFragmentRing(tx->Rings);
+
+    // No descriptor is left for the hardware to pick up.
+    RtlZeroMemory(tx->TxdBase, tx->TxSize);
+    tx->TxDescIndex = 0;
+
+    // Return everything: the packets already handed to the hardware as well as
+    // the ones that were queued but not posted yet.
+    pr->BeginIndex = pr->EndIndex;
+    pr->NextIndex = pr->EndIndex;
+    fr->BeginIndex = fr->EndIndex;
+    fr->NextIndex = fr->EndIndex;
+}
+
+/*++
+Routine Description:
+
+    Stop the chip and return every packet that is still in the transmit ring to
+    the operating system, as cancelled.
+
+    Once the chip is stopped the hardware no longer clears the OWN bit of a
+    descriptor, so a packet that was already handed to it can never be collected
+    by RtCompleteTransmitPackets. NetAdapterCx waits for the queue to drain
+    before it completes the stop, so such a packet blocks shutdown until the
+    watchdog bugchecks. The receive queue cancel stops the chip as well, and the
+    two callbacks come in either order, so this routine stops the chip itself.
+
+Arguments:
+
+    txQueue     The queue that is being cancelled.
+
+--*/
 _Use_decl_annotations_
 void
 EvtTxQueueCancel(
@@ -634,13 +689,21 @@ EvtTxQueueCancel(
     TraceEntry(TraceLoggingPointer(txQueue, "TxQueue"));
 
     RT_TXQUEUE* tx = RtGetTxQueueContext(txQueue);
-    (void)tx;
+    RT_ADAPTER* adapter = tx->Adapter;
 
-    //
-    // If the chipset is able to cancel outstanding IOs, then it should do so
-    // here. However, the RTL8168D does not seem to support such a feature, so
-    // the queue will continue to be drained like normal.
-    //
+    WdfSpinLockAcquire(adapter->Lock);
+
+    // Registers are not accessible while the chip is powered down. The packets
+    // are returned in that case too: the ring is reprogrammed when the queue
+    // starts again.
+    if (!adapter->bsdData.prohibit_access_reg)
+    {
+        re_stop(&adapter->bsdData);
+    }
+
+    RtResetTxRing(tx);
+
+    WdfSpinLockRelease(adapter->Lock);
 
     TraceExit();
 }
