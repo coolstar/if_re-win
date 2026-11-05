@@ -188,18 +188,29 @@ RtProgramOffloadDescriptor(
 
     bool ieee8021qEnabled = tx->Ieee8021qExtension.Enabled;
 
+    // The operating system marks each packet with the 802.1Q actions it wants
+    // carried out (net/ieee8021qtypes.h). A packet without an action must leave
+    // untagged: tagging every frame while the extension is enabled put a VID 0
+    // tag on all traffic, so the peer received every frame as VLAN traffic.
+    UINT8 txTagging = 0;
+
     if (ieee8021qEnabled)
+    {
+        txTagging = NetExtensionGetPacketIeee8021Q(&tx->Ieee8021qExtension, packetIndex)->TxTagging;
+    }
+
+    if (txTagging != 0)
     {
         opts2 |= RL_TDESC_VLANCTL_TAG;
         RT_TAG_802_1Q tag8021q = { 0 };
 
         NET_PACKET_IEEE8021Q* ieee8021q = NetExtensionGetPacketIeee8021Q(&tx->Ieee8021qExtension, packetIndex);
-        if (ieee8021q->TxTagging & NetPacketTxIeee8021qActionFlagPriorityRequired) {
+        if (txTagging & NetPacketTxIeee8021qActionFlagPriorityRequired) {
             tag8021q.TagHeader.Priority = ieee8021q->PriorityCodePoint;
         }
 
         UINT16 vlan = 0;
-        if (ieee8021q->TxTagging & NetPacketTxIeee8021qActionFlagVlanRequired) {
+        if (txTagging & NetPacketTxIeee8021qActionFlagVlanRequired) {
             vlan = ieee8021q->VlanIdentifier;
         }
         else {
