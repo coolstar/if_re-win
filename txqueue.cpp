@@ -390,6 +390,35 @@ RtFlushTransation(
         CSR_WRITE_1(sc, RE_TPPOLL, tx->Priority);
 }
 
+// Hand the address of the transmit descriptor ring to the chip. It is written
+// again after every chip reset: the reset drops the address the queue start
+// programmed, and the hardware would send from wherever its own pointer was
+// left.
+static
+void
+RtProgramTxRingAddress(
+    _In_ RT_TXQUEUE* tx
+)
+{
+    re_softc* sc = &tx->Adapter->bsdData;
+
+    PHYSICAL_ADDRESS pa = WdfCommonBufferGetAlignedLogicalAddress(tx->TxdArray);
+
+    switch (tx->Priority)
+    {
+    case RE_NPQ:
+    case RE_NPQ_8125:
+        CSR_WRITE_4(sc, RE_TXADDR0, pa.LowPart);
+        CSR_WRITE_4(sc, RE_TXADDR1, pa.HighPart);
+        break;
+
+    case RE_HPQ:
+        CSR_WRITE_4(sc, RE_TXADDR2, pa.LowPart);
+        CSR_WRITE_4(sc, RE_TXADDR3, pa.HighPart);
+        break;
+    }
+}
+
 static
 bool
 RtIsPacketTransferComplete(
@@ -496,8 +525,14 @@ EvtTxQueueAdvance(
 
     RT_TXQUEUE* tx = RtGetTxQueueContext(txQueue);
 
+    // A chip reset reprograms the transmit ring. Posting and completing must not
+    // run in the middle of it, so both take the adapter lock.
+    WdfSpinLockAcquire(tx->Adapter->Lock);
+
     RtTransmitPackets(tx);
     RtCompleteTransmitPackets(tx);
+
+    WdfSpinLockRelease(tx->Adapter->Lock);
 
     TraceExit();
 }
@@ -525,7 +560,6 @@ EvtTxQueueStart(
 {
     RT_TXQUEUE* tx = RtGetTxQueueContext(txQueue);
     RT_ADAPTER* adapter = tx->Adapter;
-    re_softc* sc = &adapter->bsdData;
 
     RtlZeroMemory(tx->TxdBase, tx->TxSize);
 
@@ -538,21 +572,7 @@ EvtTxQueueStart(
     // Max transmit packet size
     //adapter->CSRAddress->MtpsReg.MTPS = (RT_MAX_FRAME_SIZE + 128 - 1) / 128;
 
-    PHYSICAL_ADDRESS pa = WdfCommonBufferGetAlignedLogicalAddress(tx->TxdArray);
-
-    switch (tx->Priority)
-    {
-    case RE_NPQ:
-    case RE_NPQ_8125:
-        CSR_WRITE_4(sc, RE_TXADDR0, pa.LowPart);
-        CSR_WRITE_4(sc, RE_TXADDR1, pa.HighPart);
-        break;
-
-    case RE_HPQ:
-        CSR_WRITE_4(sc, RE_TXADDR2, pa.LowPart);
-        CSR_WRITE_4(sc, RE_TXADDR3, pa.HighPart);
-        break;
-    }
+    RtProgramTxRingAddress(tx);
 
     // XXX we need to only enable TE on "last" queue
     //adapter->CSRAddress->CmdReg |= CR_TE;
@@ -573,6 +593,7 @@ EvtTxQueueStop(
 )
 {
     RT_TXQUEUE* tx = RtGetTxQueueContext(txQueue);
+    BOOLEAN lastQueue = FALSE;
 
     WdfSpinLockAcquire(tx->Adapter->Lock);
 
@@ -585,15 +606,21 @@ EvtTxQueueStop(
         }
     }
 
-    if (1 == count)
-    {
-        //tx->Adapter->CSRAddress->CmdReg &= ~CR_TE;
-        RtTxQueueSetInterrupt(tx, false);
-    }
+    lastQueue = (1 == count) ? TRUE : FALSE;
 
     tx->Adapter->TxQueues[tx->QueueId] = WDF_NO_HANDLE;
 
     WdfSpinLockRelease(tx->Adapter->Lock);
+
+    if (lastQueue)
+    {
+        //tx->Adapter->CSRAddress->CmdReg &= ~CR_TE;
+
+        // RtTxQueueSetInterrupt waits for the deferred procedure calls to
+        // finish, and those can wait for the adapter lock, so it is called
+        // without the lock held.
+        RtTxQueueSetInterrupt(tx, false);
+    }
 }
 
 _Use_decl_annotations_
@@ -660,6 +687,14 @@ RtResetTxRing(
     pr->NextIndex = pr->EndIndex;
     fr->BeginIndex = fr->EndIndex;
     fr->NextIndex = fr->EndIndex;
+
+    // The chip reads its descriptors from this address, so write it back before
+    // the transmit path is enabled again. Skip when registers are inaccessible
+    // (for example, EvtTxQueueCancel while powered down).
+    if (!tx->Adapter->bsdData.prohibit_access_reg)
+    {
+        RtProgramTxRingAddress(tx);
+    }
 }
 
 /*++

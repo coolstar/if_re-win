@@ -35,6 +35,8 @@ RxSlideBuffers(
 	_In_ RT_RXQUEUE* rx
 );
 
+void RtResetRxRing(_In_ RT_RXQUEUE* rx);
+
 EVT_WDF_OBJECT_CONTEXT_DESTROY EvtRxQueueDestroy;
 
 EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED EvtRxQueueSetNotificationEnabled;

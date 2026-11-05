@@ -3,6 +3,7 @@
 #include "bsd.h"
 #include "if_rereg.h"
 #include "bsdexport.h"
+#include "linkstate.h"
 
 // multicast list size
 #define RT_MAX_MCAST_LIST 32
@@ -110,6 +111,11 @@ typedef struct _RT_ADAPTER
     BOOLEAN LSOv6;
 
     BOOLEAN EEEEnable;
+
+    // Last link state reported to NDIS. A link change interrupt that does not
+    // change these values must not reset the chip.
+    RT_LINK_SNAPSHOT LinkState;
+    BOOLEAN LinkStateValid;
 
     struct re_softc bsdData;
 } RT_ADAPTER, * PRT_ADAPTER;

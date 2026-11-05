@@ -325,6 +325,38 @@ RxPostBuffers(
     }
 }
 
+// Hand the address of the receive descriptor ring to the chip. It is written
+// again after every chip reset: the reset drops the address the queue start
+// programmed.
+static
+void
+RtProgramRxRingAddress(
+    _In_ RT_RXQUEUE* rx
+)
+{
+    re_softc* sc = &rx->Adapter->bsdData;
+
+    if (rx->QueueId == 0)
+    {
+        PHYSICAL_ADDRESS pa = WdfCommonBufferGetAlignedLogicalAddress(rx->RxdArray);
+        CSR_WRITE_4(sc, RE_RXADDR0, pa.LowPart);
+        CSR_WRITE_4(sc, RE_RXADDR1, pa.HighPart);
+    }
+}
+
+// Put the receive ring back to the state the chip expects after a reset: every
+// descriptor points at the buffer of its fragment again and owns it, the ring
+// start address is written to the chip, and the chip and the driver count the
+// descriptors from the same fragment. The caller must have stopped the chip.
+void
+RtResetRxRing(
+    _In_ RT_RXQUEUE* rx
+)
+{
+    RxSlideBuffers(rx);
+    RtProgramRxRingAddress(rx);
+}
+
 NTSTATUS
 RtRxQueueInitialize(
     _In_ NETPACKETQUEUE rxQueue,
@@ -386,24 +418,14 @@ EvtRxQueueStart(
 {
     RT_RXQUEUE* rx = RtGetRxQueueContext(rxQueue);
     RT_ADAPTER* adapter = rx->Adapter;
-    re_softc* sc = &adapter->bsdData;
 
     RtlZeroMemory(rx->RxdBase, rx->RxdSize);
 
     rx->DescStartIdx = 0;
 
-    PHYSICAL_ADDRESS pa = WdfCommonBufferGetAlignedLogicalAddress(rx->RxdArray);
-    if (rx->QueueId == 0)
-    {
-        CSR_WRITE_4(sc, RE_RXADDR0, pa.LowPart);
-        CSR_WRITE_4(sc, RE_RXADDR1, pa.HighPart);
-    }
-    else
-    {
-        //GigaMacSetReceiveDescriptorStartAddress(adapter, rx->QueueId, pa);
-    }
-
     WdfSpinLockAcquire(adapter->Lock);
+
+    RtProgramRxRingAddress(rx);
 
     /*if (!(adapter->CSRAddress->CmdReg & CR_RE))
     {
@@ -442,10 +464,14 @@ EvtRxQueueStop(
         //rx->Adapter->CSRAddress->CmdReg &= ~CR_RE;
     }
 
-    RtRxQueueSetInterrupt(rx, false);
     rx->Adapter->RxQueues[rx->QueueId] = WDF_NO_HANDLE;
 
     WdfSpinLockRelease(rx->Adapter->Lock);
+
+    // RtRxQueueSetInterrupt waits for the deferred procedure calls to finish,
+    // and those can wait for the adapter lock, so it is called without the lock
+    // held.
+    RtRxQueueSetInterrupt(rx, false);
 }
 
 _Use_decl_annotations_
@@ -491,8 +517,14 @@ EvtRxQueueAdvance(
 
     RT_RXQUEUE* rx = RtGetRxQueueContext(rxQueue);
 
+    // A chip reset reposts every receive descriptor. Indicating packets must not
+    // run in the middle of it, so both take the adapter lock.
+    WdfSpinLockAcquire(rx->Adapter->Lock);
+
     RxIndicateReceives(rx);
     RxPostBuffers(rx);
+
+    WdfSpinLockRelease(rx->Adapter->Lock);
 
     TraceExit();
 }
@@ -509,7 +541,11 @@ EvtRxQueueCancel(
 
     WdfSpinLockAcquire(rx->Adapter->Lock);
 
-    re_stop(&rx->Adapter->bsdData);
+    // Registers are not accessible while the chip is powered down.
+    if (!rx->Adapter->bsdData.prohibit_access_reg)
+    {
+        re_stop(&rx->Adapter->bsdData);
+    }
 
     WdfSpinLockRelease(rx->Adapter->Lock);
 

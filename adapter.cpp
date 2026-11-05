@@ -301,12 +301,16 @@ Exit:
     return status;
 }
 
+// Put both rings back to the state the chip starts from after a reset. The
+// hardware transmit and receive pointers go back to descriptor 0 on reset, so
+// the driver side has to do the same, otherwise the two sides walk the rings
+// from different positions and packets are never collected again.
 void RtResetQueues(_In_ RT_ADAPTER* adapter) {
     if (adapter->TxQueues[0]) {
-        RtGetTxQueueContext(adapter->TxQueues[0])->TxDescIndex = 0;
+        RtResetTxRing(RtGetTxQueueContext(adapter->TxQueues[0]));
     }
 
     if (adapter->RxQueues[0]) {
-        RxSlideBuffers(RtGetRxQueueContext(adapter->RxQueues[0]));
+        RtResetRxRing(RtGetRxQueueContext(adapter->RxQueues[0]));
     }
 }
