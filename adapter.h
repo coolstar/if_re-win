@@ -4,6 +4,7 @@
 #include "if_rereg.h"
 #include "bsdexport.h"
 #include "linkstate.h"
+#include "mcasthash.h"
 
 // multicast list size
 #define RT_MAX_MCAST_LIST 32
@@ -147,10 +148,9 @@ extern "C" {
 #endif
 
 void
-GetMulticastBit(
-    _In_ NET_ADAPTER_LINK_LAYER_ADDRESS const* address,
-    _Out_ _Post_satisfies_(*byte < MAX_NIC_MULTICAST_REG) UCHAR* byte,
-    _Out_ UCHAR* value
+RtMcastHashFromList(
+    _In_ RT_ADAPTER const* adapter,
+    _Out_ RT_MCAST_HASH* table
 );
 
 #ifdef __cplusplus

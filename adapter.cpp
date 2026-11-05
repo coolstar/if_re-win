@@ -64,6 +64,13 @@ EvtSetReceiveFilter(
     TraceEntryNetAdapter(netAdapter);
     RT_ADAPTER* adapter = RtGetAdapterContext(netAdapter);
 
+    // The multicast list below is read by the link change path, which programs
+    // the receive filter from a deferred procedure call. The list and the
+    // programming of it are done under the adapter lock so that the call cannot
+    // read the list while it is being replaced, and so that the read and write
+    // of the receive configuration register cannot interleave.
+    WdfSpinLockAcquire(adapter->Lock);
+
     adapter->PacketFilterFlags = NetReceiveFilterGetPacketFilter(Handle);
 
     adapter->MCAddressCount = (UINT)NetReceiveFilterGetMulticastAddressCount(Handle);
@@ -81,6 +88,9 @@ EvtSetReceiveFilter(
     }
 
     re_set_rx_packet_filter(&adapter->bsdData);
+
+    WdfSpinLockRelease(adapter->Lock);
+
     TraceExit();
 }
 
