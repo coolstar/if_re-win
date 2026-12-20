@@ -6,22 +6,36 @@
 
 #define MBit 1000000ULL
 
+// Reset the chip and put both rings back to the position the chip starts from.
+//
+// A reset clears the transmit and receive pointers inside the chip and drops
+// the ring addresses, so everything the driver knows about the rings has to be
+// rewritten here; otherwise the two sides walk the rings from different
+// positions and a packet that was handed to the chip is never collected again.
+//
+// The reset reprograms the rings, so it must not run between the two halves of
+// EvtTxQueueAdvance or EvtRxQueueAdvance, nor while a queue is starting or
+// stopping. Those paths take the adapter lock, and so does this one.
 static void RtlResetLink(_In_ RT_ADAPTER* adapter) {
     re_softc* sc = &adapter->bsdData;
 
+    WdfSpinLockAcquire(adapter->Lock);
     WdfInterruptAcquireLock(adapter->Interrupt->Handle);
+
     re_stop(sc);
 
     RtResetQueues(adapter);
 
-    // Init our MAC address
+    // The reset clears the hardware address registers as well.
     re_rar_set(sc, adapter->CurrentAddress.Address);
 
     if (adapter->isRTL8125)
         re_hw_start_unlock_8125(sc);
     else
         re_hw_start_unlock(sc);
+
     WdfInterruptReleaseLock(adapter->Interrupt->Handle);
+    WdfSpinLockRelease(adapter->Lock);
 }
 
 void RtlFirstStart(_In_ RT_ADAPTER* adapter) {
@@ -66,22 +80,24 @@ void RtlCheckLinkStatus(_In_ RT_ADAPTER* adapter) {
 
     re_softc* sc = &adapter->bsdData;
 
-    if (re_link_ok(sc)) {
-        RtlLinkUp(adapter);
+    BOOLEAN linkUp = re_link_ok(sc) ? TRUE : FALSE;
 
-        // Check Autonegotiation
-        BOOLEAN LinkAutoNeg = re_link_autoneg(sc);
+    // Read the PHY status before the reset below: the reset clears the very
+    // bits that the link state is read from.
+    UINT32 msr = 0;
 
-        UINT32 msr = 0;
-
+    if (linkUp) {
         if (adapter->isRTL8125)
             msr = CSR_READ_4(sc, RE_PHY_STATUS);
         else
             msr = CSR_READ_1(sc, RE_PHY_STATUS);
+    }
 
-        NET_IF_MEDIA_DUPLEX_STATE duplexState = (msr & RL_PHY_STATUS_FULL_DUP) ? MediaDuplexStateFull : MediaDuplexStateHalf;
+    NET_IF_MEDIA_DUPLEX_STATE duplexState = MediaDuplexStateUnknown;
+    ULONG64 linkSpeed = NDIS_LINK_SPEED_UNKNOWN;
 
-        ULONG64 linkSpeed = NDIS_LINK_SPEED_UNKNOWN;
+    if (linkUp) {
+        duplexState = (msr & RL_PHY_STATUS_FULL_DUP) ? MediaDuplexStateFull : MediaDuplexStateHalf;
 
         if (msr & RL_PHY_STATUS_10M)
             linkSpeed = 10 * MBit;
@@ -99,6 +115,34 @@ void RtlCheckLinkStatus(_In_ RT_ADAPTER* adapter) {
             linkSpeed = 2500 * MBit;
         else if (msr & RL_PHY_STATUS_5000MF)
             linkSpeed = 5000 * MBit;
+    }
+
+    RT_LINK_SNAPSHOT current;
+
+    RtLinkSnapshotInit(
+        &current,
+        linkUp ? 1 : 0,
+        (unsigned long long) linkSpeed,
+        duplexState == MediaDuplexStateFull ? 1 : 0);
+
+    // A link change interrupt does not always mean the link state changed. A
+    // reset for an unchanged state tears down and reprograms the data path for
+    // nothing, which is what made the transmit ring drift away from the chip.
+    if (RtLinkChangeNeedsReset(&adapter->LinkState, adapter->LinkStateValid, &current)) {
+        if (linkUp)
+            RtlLinkUp(adapter);
+        else
+            RtlLinkDown(adapter);
+
+        adapter->LinkState = current;
+        adapter->LinkStateValid = TRUE;
+    }
+
+    NET_ADAPTER_LINK_STATE linkState;
+
+    if (linkUp) {
+        // Check Autonegotiation
+        BOOLEAN LinkAutoNeg = re_link_autoneg(sc);
 
         NET_ADAPTER_AUTO_NEGOTIATION_FLAGS autoNegotiationFlags = NetAdapterAutoNegotiationFlagNone;
         if (LinkAutoNeg) {
@@ -129,7 +173,6 @@ void RtlCheckLinkStatus(_In_ RT_ADAPTER* adapter) {
             break;
         }
 
-        NET_ADAPTER_LINK_STATE linkState;
         NET_ADAPTER_LINK_STATE_INIT(
             &linkState,
             linkSpeed,
@@ -137,12 +180,8 @@ void RtlCheckLinkStatus(_In_ RT_ADAPTER* adapter) {
             duplexState,
             pauseFunctions,
             autoNegotiationFlags);
-        NetAdapterSetLinkState(adapter->NetAdapter, &linkState);
     }
     else {
-        RtlLinkDown(adapter);
-
-        NET_ADAPTER_LINK_STATE linkState;
         NET_ADAPTER_LINK_STATE_INIT(
             &linkState,
             NDIS_LINK_SPEED_UNKNOWN,
@@ -150,8 +189,9 @@ void RtlCheckLinkStatus(_In_ RT_ADAPTER* adapter) {
             MediaDuplexStateUnknown,
             NetAdapterPauseFunctionTypeUnknown,
             NetAdapterAutoNegotiationFlagNone);
-        NetAdapterSetLinkState(adapter->NetAdapter, &linkState);
     }
+
+    NetAdapterSetLinkState(adapter->NetAdapter, &linkState);
 
     TraceExit();
 }

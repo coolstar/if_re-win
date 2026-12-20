@@ -188,18 +188,29 @@ RtProgramOffloadDescriptor(
 
     bool ieee8021qEnabled = tx->Ieee8021qExtension.Enabled;
 
+    // The operating system marks each packet with the 802.1Q actions it wants
+    // carried out (net/ieee8021qtypes.h). A packet without an action must leave
+    // untagged: tagging every frame while the extension is enabled put a VID 0
+    // tag on all traffic, so the peer received every frame as VLAN traffic.
+    UINT8 txTagging = 0;
+
     if (ieee8021qEnabled)
+    {
+        txTagging = NetExtensionGetPacketIeee8021Q(&tx->Ieee8021qExtension, packetIndex)->TxTagging;
+    }
+
+    if (txTagging != 0)
     {
         opts2 |= RL_TDESC_VLANCTL_TAG;
         RT_TAG_802_1Q tag8021q = { 0 };
 
         NET_PACKET_IEEE8021Q* ieee8021q = NetExtensionGetPacketIeee8021Q(&tx->Ieee8021qExtension, packetIndex);
-        if (ieee8021q->TxTagging & NetPacketTxIeee8021qActionFlagPriorityRequired) {
+        if (txTagging & NetPacketTxIeee8021qActionFlagPriorityRequired) {
             tag8021q.TagHeader.Priority = ieee8021q->PriorityCodePoint;
         }
 
         UINT16 vlan = 0;
-        if (ieee8021q->TxTagging & NetPacketTxIeee8021qActionFlagVlanRequired) {
+        if (txTagging & NetPacketTxIeee8021qActionFlagVlanRequired) {
             vlan = ieee8021q->VlanIdentifier;
         }
         else {
@@ -390,6 +401,35 @@ RtFlushTransation(
         CSR_WRITE_1(sc, RE_TPPOLL, tx->Priority);
 }
 
+// Hand the address of the transmit descriptor ring to the chip. It is written
+// again after every chip reset: the reset drops the address the queue start
+// programmed, and the hardware would send from wherever its own pointer was
+// left.
+static
+void
+RtProgramTxRingAddress(
+    _In_ RT_TXQUEUE* tx
+)
+{
+    re_softc* sc = &tx->Adapter->bsdData;
+
+    PHYSICAL_ADDRESS pa = WdfCommonBufferGetAlignedLogicalAddress(tx->TxdArray);
+
+    switch (tx->Priority)
+    {
+    case RE_NPQ:
+    case RE_NPQ_8125:
+        CSR_WRITE_4(sc, RE_TXADDR0, pa.LowPart);
+        CSR_WRITE_4(sc, RE_TXADDR1, pa.HighPart);
+        break;
+
+    case RE_HPQ:
+        CSR_WRITE_4(sc, RE_TXADDR2, pa.LowPart);
+        CSR_WRITE_4(sc, RE_TXADDR3, pa.HighPart);
+        break;
+    }
+}
+
 static
 bool
 RtIsPacketTransferComplete(
@@ -496,8 +536,14 @@ EvtTxQueueAdvance(
 
     RT_TXQUEUE* tx = RtGetTxQueueContext(txQueue);
 
+    // A chip reset reprograms the transmit ring. Posting and completing must not
+    // run in the middle of it, so both take the adapter lock.
+    WdfSpinLockAcquire(tx->Adapter->Lock);
+
     RtTransmitPackets(tx);
     RtCompleteTransmitPackets(tx);
+
+    WdfSpinLockRelease(tx->Adapter->Lock);
 
     TraceExit();
 }
@@ -525,7 +571,6 @@ EvtTxQueueStart(
 {
     RT_TXQUEUE* tx = RtGetTxQueueContext(txQueue);
     RT_ADAPTER* adapter = tx->Adapter;
-    re_softc* sc = &adapter->bsdData;
 
     RtlZeroMemory(tx->TxdBase, tx->TxSize);
 
@@ -538,21 +583,7 @@ EvtTxQueueStart(
     // Max transmit packet size
     //adapter->CSRAddress->MtpsReg.MTPS = (RT_MAX_FRAME_SIZE + 128 - 1) / 128;
 
-    PHYSICAL_ADDRESS pa = WdfCommonBufferGetAlignedLogicalAddress(tx->TxdArray);
-
-    switch (tx->Priority)
-    {
-    case RE_NPQ:
-    case RE_NPQ_8125:
-        CSR_WRITE_4(sc, RE_TXADDR0, pa.LowPart);
-        CSR_WRITE_4(sc, RE_TXADDR1, pa.HighPart);
-        break;
-
-    case RE_HPQ:
-        CSR_WRITE_4(sc, RE_TXADDR2, pa.LowPart);
-        CSR_WRITE_4(sc, RE_TXADDR3, pa.HighPart);
-        break;
-    }
+    RtProgramTxRingAddress(tx);
 
     // XXX we need to only enable TE on "last" queue
     //adapter->CSRAddress->CmdReg |= CR_TE;
@@ -573,6 +604,7 @@ EvtTxQueueStop(
 )
 {
     RT_TXQUEUE* tx = RtGetTxQueueContext(txQueue);
+    BOOLEAN lastQueue = FALSE;
 
     WdfSpinLockAcquire(tx->Adapter->Lock);
 
@@ -585,15 +617,21 @@ EvtTxQueueStop(
         }
     }
 
-    if (1 == count)
-    {
-        //tx->Adapter->CSRAddress->CmdReg &= ~CR_TE;
-        RtTxQueueSetInterrupt(tx, false);
-    }
+    lastQueue = (1 == count) ? TRUE : FALSE;
 
     tx->Adapter->TxQueues[tx->QueueId] = WDF_NO_HANDLE;
 
     WdfSpinLockRelease(tx->Adapter->Lock);
+
+    if (lastQueue)
+    {
+        //tx->Adapter->CSRAddress->CmdReg &= ~CR_TE;
+
+        // RtTxQueueSetInterrupt waits for the deferred procedure calls to
+        // finish, and those can wait for the adapter lock, so it is called
+        // without the lock held.
+        RtTxQueueSetInterrupt(tx, false);
+    }
 }
 
 _Use_decl_annotations_
@@ -625,6 +663,69 @@ EvtTxQueueSetNotificationEnabled(
     TraceExit();
 }
 
+/*++
+Routine Description:
+
+    Put the transmit ring back to the state the chip expects after a reset: no
+    descriptor belongs to the hardware, the next descriptor to program is the
+    first one, and every packet and fragment is back with the operating system.
+
+    The caller must have stopped the chip first. The descriptors are dropped
+    without waiting for the OWN bit, because the hardware will not clear it any
+    more: a descriptor that is left in the ring would keep the queue from ever
+    draining.
+
+Arguments:
+
+    tx      The queue whose ring is reset.
+
+--*/
+void
+RtResetTxRing(
+    _In_ RT_TXQUEUE* tx
+)
+{
+    NET_RING* pr = NetRingCollectionGetPacketRing(tx->Rings);
+    NET_RING* fr = NetRingCollectionGetFragmentRing(tx->Rings);
+
+    // No descriptor is left for the hardware to pick up.
+    RtlZeroMemory(tx->TxdBase, tx->TxSize);
+    tx->TxDescIndex = 0;
+
+    // Return everything: the packets already handed to the hardware as well as
+    // the ones that were queued but not posted yet.
+    pr->BeginIndex = pr->EndIndex;
+    pr->NextIndex = pr->EndIndex;
+    fr->BeginIndex = fr->EndIndex;
+    fr->NextIndex = fr->EndIndex;
+
+    // The chip reads its descriptors from this address, so write it back before
+    // the transmit path is enabled again. Skip when registers are inaccessible
+    // (for example, EvtTxQueueCancel while powered down).
+    if (!tx->Adapter->bsdData.prohibit_access_reg)
+    {
+        RtProgramTxRingAddress(tx);
+    }
+}
+
+/*++
+Routine Description:
+
+    Stop the chip and return every packet that is still in the transmit ring to
+    the operating system, as cancelled.
+
+    Once the chip is stopped the hardware no longer clears the OWN bit of a
+    descriptor, so a packet that was already handed to it can never be collected
+    by RtCompleteTransmitPackets. NetAdapterCx waits for the queue to drain
+    before it completes the stop, so such a packet blocks shutdown until the
+    watchdog bugchecks. The receive queue cancel stops the chip as well, and the
+    two callbacks come in either order, so this routine stops the chip itself.
+
+Arguments:
+
+    txQueue     The queue that is being cancelled.
+
+--*/
 _Use_decl_annotations_
 void
 EvtTxQueueCancel(
@@ -634,13 +735,21 @@ EvtTxQueueCancel(
     TraceEntry(TraceLoggingPointer(txQueue, "TxQueue"));
 
     RT_TXQUEUE* tx = RtGetTxQueueContext(txQueue);
-    (void)tx;
+    RT_ADAPTER* adapter = tx->Adapter;
 
-    //
-    // If the chipset is able to cancel outstanding IOs, then it should do so
-    // here. However, the RTL8168D does not seem to support such a feature, so
-    // the queue will continue to be drained like normal.
-    //
+    WdfSpinLockAcquire(adapter->Lock);
+
+    // Registers are not accessible while the chip is powered down. The packets
+    // are returned in that case too: the ring is reprogrammed when the queue
+    // starts again.
+    if (!adapter->bsdData.prohibit_access_reg)
+    {
+        re_stop(&adapter->bsdData);
+    }
+
+    RtResetTxRing(tx);
+
+    WdfSpinLockRelease(adapter->Lock);
 
     TraceExit();
 }

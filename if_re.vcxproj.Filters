@@ -124,6 +124,12 @@
     <ClInclude Include="link.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="linkstate.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="mcasthash.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="netringiterator.h">
       <Filter>Header Files</Filter>
     </ClInclude>

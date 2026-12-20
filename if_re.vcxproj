@@ -213,7 +213,9 @@
     <ClInclude Include="if_rereg.h" />
     <ClInclude Include="interrupt.h" />
     <ClInclude Include="link.h" />
+    <ClInclude Include="linkstate.h" />
     <ClInclude Include="mbuf.h" />
+    <ClInclude Include="mcasthash.h" />
     <ClInclude Include="mii.h" />
     <ClInclude Include="netringiterator.h" />
     <ClInclude Include="power.h" />

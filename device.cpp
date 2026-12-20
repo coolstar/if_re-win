@@ -190,7 +190,10 @@ RtInitializeHardware(
     re_get_hw_mac_address(&adapter->bsdData, adapter->PermanentAddress.Address);
     adapter->PermanentAddress.Length = ETHERNET_LENGTH_OF_ADDRESS;
 
-    if (adapter->OverrideAddress) {
+    // The configured NetworkAddress, when there is one, has already been read
+    // into CurrentAddress. Without it the current address would stay empty and
+    // every reset would program the hardware address registers with zeros.
+    if (!adapter->OverrideAddress) {
         RtlCopyMemory(&adapter->CurrentAddress, &adapter->PermanentAddress, sizeof(adapter->PermanentAddress));
     }
 

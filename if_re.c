@@ -9917,8 +9917,11 @@ static void re_set_rx_packet_filter(struct re_softc *sc)
                 );
         }
         else {
-            rxfilt |= ((flags & NetPacketFilterFlagAllMulticast) ? (RE_RXCFG_RX_ALLPHYS | RE_RXCFG_RX_MULTI) : 0);
-            rxfilt |= ((flags & NetPacketFilterFlagMulticast) ? (RE_RXCFG_RX_ALLPHYS | RE_RXCFG_RX_MULTI) : 0);
+            /* RE_RXCFG_RX_ALLPHYS lets the chip accept every unicast address
+               and is set for promiscuous mode only, the same as the branch
+               below; the multicast flag alone opens the hash filter only. */
+            rxfilt |= ((flags & NetPacketFilterFlagAllMulticast) ? RE_RXCFG_RX_MULTI : 0);
+            rxfilt |= ((flags & NetPacketFilterFlagMulticast) ? RE_RXCFG_RX_MULTI : 0);
             rxfilt |= ((flags & NetPacketFilterFlagBroadcast) ? RE_RXCFG_RX_BROAD : 0);
             rxfilt |= ((flags & NetPacketFilterFlagDirected) ? RE_RXCFG_RX_INDIV : 0);
         }
@@ -9947,27 +9950,18 @@ static void re_set_rx_packet_filter(struct re_softc *sc)
         CSR_WRITE_4(sc, RE_RXCFG, rxfilt);
 
 #ifdef _WIN32
-        typedef union {
-            struct {
-                uint32_t mask0;
-                uint32_t mask4;
-            };
-            uint8_t bytes[32];
-        } MarRegs;
-
-        MarRegs regs = { 0 };
+        /* The multicast list belongs to the adapter and is replaced by
+           EvtSetReceiveFilter, so every caller of this function holds the
+           adapter lock; the reset path already holds it. */
+        RT_MCAST_HASH table;
 
         if (flags & (NetPacketFilterFlagPromiscuous | NetPacketFilterFlagAllMulticast)) {
-            regs.mask0 = 0xffffffff;
-            regs.mask4 = 0xffffffff;
+            RtMcastHashClear(&table);
+            table.Reg[0] = 0xffffffff;
+            table.Reg[1] = 0xffffffff;
         }
         else {
-            for (UINT i = 0; i < sc->dev->MCAddressCount; i++) {
-                UCHAR byte, bit;
-                NET_ADAPTER_LINK_LAYER_ADDRESS address = sc->dev->MCList[i];
-                GetMulticastBit(&sc->dev->MCList[i], &byte, &bit);
-                regs.bytes[byte] |= bit;
-            }
+            RtMcastHashFromList(sc->dev, &table);
         }
 
         u_int8_t  enable_cfg_reg_write = 0;
@@ -9978,8 +9972,8 @@ static void re_set_rx_packet_filter(struct re_softc *sc)
         if (enable_cfg_reg_write)
             re_enable_cfg9346_write(sc);
 
-        CSR_WRITE_4(sc, RE_MAR0, regs.mask0);
-        CSR_WRITE_4(sc, RE_MAR4, regs.mask4);
+        CSR_WRITE_4(sc, RE_MAR0, table.Reg[0]);
+        CSR_WRITE_4(sc, RE_MAR4, table.Reg[1]);
 
         if (enable_cfg_reg_write)
             re_disable_cfg9346_write(sc);

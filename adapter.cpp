@@ -64,6 +64,13 @@ EvtSetReceiveFilter(
     TraceEntryNetAdapter(netAdapter);
     RT_ADAPTER* adapter = RtGetAdapterContext(netAdapter);
 
+    // The multicast list below is read by the link change path, which programs
+    // the receive filter from a deferred procedure call. The list and the
+    // programming of it are done under the adapter lock so that the call cannot
+    // read the list while it is being replaced, and so that the read and write
+    // of the receive configuration register cannot interleave.
+    WdfSpinLockAcquire(adapter->Lock);
+
     adapter->PacketFilterFlags = NetReceiveFilterGetPacketFilter(Handle);
 
     adapter->MCAddressCount = (UINT)NetReceiveFilterGetMulticastAddressCount(Handle);
@@ -81,6 +88,9 @@ EvtSetReceiveFilter(
     }
 
     re_set_rx_packet_filter(&adapter->bsdData);
+
+    WdfSpinLockRelease(adapter->Lock);
+
     TraceExit();
 }
 
@@ -301,12 +311,16 @@ Exit:
     return status;
 }
 
+// Put both rings back to the state the chip starts from after a reset. The
+// hardware transmit and receive pointers go back to descriptor 0 on reset, so
+// the driver side has to do the same, otherwise the two sides walk the rings
+// from different positions and packets are never collected again.
 void RtResetQueues(_In_ RT_ADAPTER* adapter) {
     if (adapter->TxQueues[0]) {
-        RtGetTxQueueContext(adapter->TxQueues[0])->TxDescIndex = 0;
+        RtResetTxRing(RtGetTxQueueContext(adapter->TxQueues[0]));
     }
 
     if (adapter->RxQueues[0]) {
-        RxSlideBuffers(RtGetRxQueueContext(adapter->RxQueues[0]));
+        RtResetRxRing(RtGetRxQueueContext(adapter->RxQueues[0]));
     }
 }
